@@ -1,4 +1,5 @@
 import {SIM_INIT} from '../src/wgsl/sim.js';
+import {independentSwell} from '../src/wgsl/independent-swell.js';
 import {cosSpreadNorm} from '../src/numerics.js';
 import {cascadeBands} from '../src/ocean-contracts.js';
 import {windDirectionShader} from '../src/wgsl/wind-direction.js';
@@ -10,7 +11,9 @@ export async function verifyEnsemble(device,progress,query=new URLSearchParams(g
  const u=device.createBuffer({size:224,usage:B.UNIFORM|B.COPY_DST});
  const h=device.createBuffer({size:bytes,usage:B.STORAGE|B.COPY_SRC});
  const r=device.createBuffer({size:bytes,usage:B.MAP_READ|B.COPY_DST});
- const pipeline=await device.createComputePipelineAsync({layout:'auto',compute:{module:device.createShaderModule({code:windDirectionShader(SIM_INIT,query)}),entryPoint:'main'}});
+ const source=windDirectionShader(SIM_INIT,query);
+ const split=query.get('abSwell')==='independent';
+ const pipeline=await device.createComputePipelineAsync({layout:'auto',compute:{module:device.createShaderModule({code:split?independentSwell(source):source}),entryPoint:'main'}});
  const bg=device.createBindGroup({layout:pipeline.getBindGroupLayout(0),entries:[{binding:0,resource:{buffer:u}},{binding:1,resource:{buffer:h}}]});
  const f=new Float32Array(56);
  for(const [c,band] of bands.entries()){f[c]=band.length;f[8+c]=band.min;f[16+c]=band.max;}
@@ -32,6 +35,7 @@ export async function verifyEnsemble(device,progress,query=new URLSearchParams(g
  const ledger=spectrumLedger(P),target=ledger.windM0+ledger.swellM0;
  [u,h,r].forEach(b=>b.destroy());
  return {settings:P,bands,direction:query.get('abDirection')==='equilibrium'?'equilibrium':'legacy',independentSeeds:64,meanVariance:mean,standardError:se,student95Interval:ci,continuousGravityVariance:target,meanSignificantHeight:4*Math.sqrt(mean),targetSignificantHeight:4*Math.sqrt(target),meanLinearSlopeVariance:realizations.reduce((s,v)=>s+v.mss,0)/64,
+ swellRealization:split?'independent':'shared',
  status:target>=ci[0]&&target<=ci[1]&&realizations.every(v=>v.invalid===0)?'PASS':'FAIL',realizations,
  interpretation:'64 independent Gaussian initial spectra. Student interval assumes independent seed realizations. CPU integration uses the 0.2 hybrid wind spectrum and normalized swell band. Discretization and domain cutoff bias remain. Compatibility is not oceanographic calibration.',ledger};
 }

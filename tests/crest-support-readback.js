@@ -11,8 +11,15 @@ export async function crestSheetReadback(device,nodes,opticalEnds=false){
     await read.mapAsync(GPUMapMode.READ);
     const values=new Float32Array(read.getMappedRange()),stride=CREST_SHEET_NODE_BYTES/4,chains=[];
     let nonfinite=0,openEnds=0,maxGap=0;
+    const events={birth:0,continued:0,retired:0,projectionLost:0,axisLost:0};
+    const ended=[];
     for(const value of values)nonfinite+=!Number.isFinite(value);
     for(let chain=0;chain<CREST_SHEET_COUNT;chain++){
+      const base=(chain*CREST_SHEET_NODES+4)*stride;
+      const generation=values[base+19],state=values[base+23];
+      const outcome=['idle','birth','continued','retired','projectionLost','axisLost'][state];
+      if(state>0)events[outcome]++;
+      if(state>=3)ended.push({chain,generation,outcome});
       const active=[];
       for(let n=0;n<CREST_SHEET_NODES;n++){
         const k=(chain*CREST_SHEET_NODES+n)*stride;
@@ -24,10 +31,11 @@ export async function crestSheetReadback(device,nodes,opticalEnds=false){
       for(let n=1;n<active.length;n++)maxGap=Math.max(maxGap,Math.hypot(...active[n].position.map((v,i)=>v-active[n-1].position[i])));
       const code=values[(chain*CREST_SHEET_NODES+4)*stride+15];
       const reasons=['unset','ridge projection','tangent turn','event support','trace limit'];
-      chains.push({index:chain,ends:[reasons[code%16],reasons[Math.floor(code/16)]],nodes:active});
+      chains.push({index:chain,generation,outcome,travel:values[base+35],axis:[values[base+27],values[base+31]],
+        ends:[reasons[code%16],reasons[Math.floor(code/16)]],nodes:active});
     }
     read.unmap();
-    return {status:nonfinite===0&&openEnds===0?'PASS':'FAIL',nonfinite,openEnds,opticalEnds,maxAdjacentDistance:maxGap,activeChains:chains.length,chains,
+    return {status:nonfinite===0&&openEnds===0?'PASS':'FAIL',nonfinite,openEnds,opticalEnds,maxAdjacentDistance:maxGap,activeChains:chains.length,chains,events,ended,
       scope:'Actual production sheet nodes. Finite state and closed endpoints only; not visual, phase-identity or physical-breaking certification.'};
   }finally{read.destroy();}
 }

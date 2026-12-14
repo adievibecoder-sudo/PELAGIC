@@ -1,4 +1,5 @@
 import {PRESETS,LIGHTING_PRESETS,RANGES,toURL} from './settings.js';
+import {previewOptions,sameRenderOptions,withRenderDefaults} from './render-options.js';
 const $=id=>document.getElementById(id);
 const descriptions={
   windSpeed:'Mean wind measured 10 m above water. The sea takes time to develop in gradual mode.',
@@ -19,6 +20,7 @@ const descriptions={
   sunAzim:'Manual solar direction. Disable astronomical light to edit.',
   frontWidth:'Width of the moving regional weather cell; enabled separately above.',
   frontSpeed:'Travel speed of the regional cell, using the weather clock.',
+  frontHeading:'Travel bearing of the front. A turn keeps the centre in place.',
   timeScale:'Wave playback only. Zero freezes waves while weather may continue.',
   astronomyRate:'Seconds of astronomical time per real second; enable astronomical light first.',
   resolution:'Pixel scale. Adaptive resolution may adjust it while enabled.'
@@ -32,6 +34,7 @@ const groups=[
  ['Water & light',[
  ['turbidity','Organic turbidity','',.01],['dissolvedAbsorption','Dissolved absorption (450 nm)','1/m',.005],['mineralScattering','Mineral scattering (550 nm)','1/m',.01],['sunElev','Sun elevation','deg',.1],['sunAzim','Sun azimuth','deg',1],['exposure','Exposure','x',.01],['bloom','Lens bloom','',.005]]],
  ['Atmosphere',[
+ ['frontHeading','Regional front heading','deg',1],
  ['clouds','Cloud coverage','',.01],['cloudDepth','Cloud depth','km',.05],['veil','High ice cloud','',.01],['haze','Aerosol density','',.1],['rain','Rainfall','',.01],['weatherRate','Weather time compression','x',1],['frontWidth','Regional front width','km',1],['frontSpeed','Regional front speed','m/s',1]]],
  ['Time & place',[
  ['hour','Time (UTC)','h',.05],['latitude','Latitude','deg',.1],['longitude','Longitude','deg',.1],['timeScale','Wave playback speed','x',.25],['astronomyRate','Astronomical clock speed','x',1]]],
@@ -66,6 +69,31 @@ export function setupUI(P,cam,api) {
   const modeRow=document.createElement('label');modeRow.className='select-row';modeRow.textContent='Changes';modeRow.append(mode);
   mode.value=P.environmentMode;mode.onchange=()=>api.change('environmentMode',mode.value);$('control-groups').prepend(modeRow);
   const front=document.createElement('label');front.className='check';front.textContent=' Regional weather front';const enabled=document.createElement('input');enabled.type='checkbox';enabled.checked=P.frontEnabled;enabled.setAttribute('aria-label','Regional weather front');enabled.onchange=()=>change('frontEnabled',enabled.checked);front.prepend(enabled);modeRow.after(front);
+  const previewRow=document.createElement('div');previewRow.className='weather-transition';
+  const previewLabel=document.createElement('label');previewLabel.htmlFor='renderer-preview';previewLabel.textContent='Renderer preview';
+  const previewSelect=document.createElement('select');previewSelect.id='renderer-preview';
+  const current=api.rendering();
+  const choices={standard:'Standard',waves:'Independent swell',optics:'Refracted sunlight',breaking:'Spilling crests',weather:'Evolving weather',combined:'Weather and spilling crests',integrated:'All experiments'};
+  let selected='';
+  for(const [id,name] of Object.entries(choices)){
+    previewSelect.add(new Option(name,id));
+    if(sameRenderOptions(current,withRenderDefaults(previewOptions(id))))selected=id;
+  }
+  if(!selected)previewSelect.add(new Option('Custom settings',''));
+  previewSelect.value=selected;
+  const apply=document.createElement('button');apply.textContent='Load preview';apply.disabled=true;
+  previewSelect.onchange=()=>{apply.disabled=!previewSelect.value||previewSelect.value===selected;};
+  apply.onclick=()=>api.preview(previewSelect.value);
+  const previewHint=document.createElement('p');previewHint.className='hint';
+  previewHint.textContent='Experimental previews reload the scene. Time, weather and camera carry over. Foam and spray build up again.';
+  previewRow.append(previewLabel,previewSelect,apply,previewHint);
+  $('control-groups').append(previewRow);
+  const flashes=document.createElement('input');flashes.type='checkbox';flashes.checked=P.electrified;
+  if(current.abWeather==='columns'){
+    const label=document.createElement('label');label.className='check';
+    label.append(flashes,' Cloud flashes in the regional front (1× weather only)');
+    flashes.onchange=()=>change('electrified',flashes.checked);front.after(label);
+  }
   const transition=document.createElement('div');transition.className='weather-transition';
   const targetLabel=document.createElement('label');targetLabel.textContent='Next weather';targetLabel.htmlFor='weather-target';
   const target=document.createElement('select');target.id='weather-target';target.setAttribute('aria-label','Next weather');
@@ -93,6 +121,7 @@ export function setupUI(P,cam,api) {
     const state=api.controls(),values=state.values;
     for(const [k,set]of controls)set(values[k]);
     mode.value=P.environmentMode;enabled.checked=P.frontEnabled;cloudSelect.value=values.cloudType;
+    flashes.checked=P.electrified;flashes.disabled=!P.frontEnabled||P.weatherRate!==1;
     $('pause').textContent=P.paused?'Play':'Pause';$('quality').value=P.quality;$('camera-mode').value=P.cameraMode;$('astronomy').checked=P.astronomy;$('adaptive').checked=P.adaptive;$('debug').value=P.debug;
     for(const key of ['date','seed'])if(document.activeElement!==$(key))$(key).value=P[key];
     for(const key of ['sunElev','sunAzim'])$(key).disabled=P.astronomy;

@@ -12,6 +12,36 @@ export const CREST_SHEET_NODE_BYTES=144;
 const NODE=/* wgsl */`struct CrestNode {position:vec4f,across:vec4f,front:vec4f,back:vec4f,section:array<vec4f,5>};`;
 export {NODE as CREST_NODE_WGSL};
 
+// An open-ocean spilling lip. Endpoints stay on the five displaced water
+// samples, including on steep flanks. The crest frame points into travel.
+export function spillingSheet(){
+  let code=replaceShader(CREST_SHEET_RENDER,'fn sheetPoint(n:CrestNode,u:f32)->vec3f {',/* wgsl */`
+fn spillPoint(n:CrestNode,j:u32)->vec3f {
+  let u=f32(j)*.25;
+  let wet=n.section[j].xyz;
+  let age=n.front.w;
+  let profile=array<f32,5>(0.0,.86,1.0,.37,0.0);
+  let strength=smoothstep(.015,.48,n.across.w);
+  let local=vec3f(n.position.x+F.worldOrigin.x*1000.0,n.position.y,n.position.z+F.worldOrigin.y*1000.0);
+  let turbulence=frothNoise(local*1.8+vec3f(0,age*1.7,0));
+  let h=n.position.w*profile[j]*strength*(.14+.75*smoothstep(.31,.77,turbulence));
+  let travel=n.across.xyz*(h*(.85-u));
+  return wet+travel+vec3f(0,h+.003,0);
+}
+fn sheetPoint(n:CrestNode,u:f32)->vec3f {`);
+  code=replaceShader(code,'let world=sheetPoint(n,u);','let world=spillPoint(n,across);');
+  code=replaceShader(code,'let crossSlope=select((n.position.xyz-n.front.xyz)*2.0,(n.back.xyz-n.position.xyz)*2.0,u>.5)+vec3f(0,cos(angle)*PI*radius*.5,0);',
+    'let crossSlope=spillPoint(n,min(across+1u,4u))-spillPoint(n,max(1u,across)-1u);');
+  code=replaceShader(code,'o.uv=vec2f(f32(along)*.8,u);','o.uv=vec2f(n.front.w,u);');
+  code=replaceShader(code,'let pores=frothNoise(porePosition*5.0)*.75+frothNoise(porePosition*13.0)*.25;',
+    'let moving=porePosition+vec3f(0,i.uv.x*.55,0);let pores=frothNoise(moving*5.0)*.75+frothNoise(moving*13.0)*.25;');
+  return replaceShader(code,'let tau=6.0*edge*holes;',`
+  // Resolve a common porous boundary across overlapping support chains.
+  let billow=frothNoise(porePosition*2.4+vec3f(0,F.camPos.w*.75,0));
+  let breakup=smoothstep(.40,.64,.55*billow+.45*pores);
+  let tau=5.0*edge*holes*breakup;`);
+}
+
 export function crestSheetShader(code,query){
   if(query.get('abCrestShape')!=='sheet')return code;
   if(query.get('abCrest')!=='phase')throw Error('Crest sheets require phase tracking');
@@ -135,12 +165,31 @@ fn sheetSurface(q:vec2f)->vec3f {`);
     }`);
     code=replaceShader(code,'  crestNodes[index].back=vec4f(sheetSurface(q-axis*radius),0);',/* wgsl */`
   crestNodes[index].back=vec4f(sheetSurface(q-axis*radius),0);
-  for(var j=0u;j<5u;j++){
-    let u=f32(j)*.25;
-    let water=sheetSurface(q+axis*radius*(1.0-2.0*u));
-    crestNodes[index].section[j]=vec4f(water,0);
-  }`);
+  // The two endpoints and the centre already have full six-band samples.
+  crestNodes[index].section[0]=vec4f(crestNodes[index].front.xyz,0);
+  crestNodes[index].section[1]=vec4f(sheetSurface(q+axis*radius*.5),0);
+  crestNodes[index].section[2]=vec4f(centre,0);
+  crestNodes[index].section[3]=vec4f(sheetSurface(q-axis*radius*.5),0);
+  crestNodes[index].section[4]=crestNodes[index].back;`);
   }
+  // Unused centre section w components carry one generation per successful
+  // birth, plus the outcome, principal axis and travel of this update.
+  // A reused particle slot alone is insufficient for temporal association.
+  code=replaceShader(code,'  if(F.foamP.z<=0.0){p.p.w=0;',`  let centreNode=index*9u+4u;
+  let generation=crestNodes[centreNode].section[0].w;
+  let oldAxis=vec2f(crestNodes[centreNode].section[2].w,crestNodes[centreNode].section[3].w);
+  crestNodes[centreNode].section[1].w=select(0.0,3.0,p.p.w>0.0);
+  if(F.foamP.z<=0.0){p.p.w=0;`);
+  code=replaceShader(code,'  if(crest.valid==0.0){',`  let turn=abs(dot(oldAxis,crest.axis));
+  let lostAxis=!spawn && turn<.75;
+  if(crest.valid==0.0 || lostAxis){
+    if(!spawn){crestNodes[centreNode].section[1].w=select(4.0,5.0,crest.valid>0.0);}`);
+  code=replaceShader(code,'  buildCrestSheet(index,crest,p.v.xz,p.v.w,sheetActivity,spawn);',`  buildCrestSheet(index,crest,p.v.xz,p.v.w,sheetActivity,spawn);
+  crestNodes[centreNode].section[0].w=generation+select(0.0,1.0,spawn);
+  crestNodes[centreNode].section[1].w=select(2.0,1.0,spawn);
+  crestNodes[centreNode].section[2].w=crest.axis.x;
+  crestNodes[centreNode].section[3].w=crest.axis.y;
+  crestNodes[centreNode].section[4].w=select(distance(crest.q,p.v.xz),0.0,spawn);`);
   return code;
 }
 

@@ -22,7 +22,7 @@ export async function sourceManifest(root) {
 
 export async function writeEvidence(root, stage, name, bytes) {
   if (!/^(stage-0[1-4]|v03-[a-z0-9-]{1,40}|v04-(p[01]|ma)[a-z0-9-]{0,40})$/.test(stage) ||
-      !/^[a-zA-Z0-9_-]+\.(png|webm|json)$/.test(name)) throw new Error('Invalid evidence path');
+      !/^[a-zA-Z0-9_-]+\.(png|webp|webm|json)$/.test(name)) throw new Error('Invalid evidence path');
   const dir=path.join(root,'evidence',stage);
   await fs.mkdir(dir,{recursive:true});
   await fs.writeFile(path.join(dir,name),bytes,{flag:'wx'});

@@ -12,6 +12,12 @@ export function particleWindShader(code,query){
    '(F.windP[0].xy*F.windP[0].z)');
 }
 export function particleMotionShader(code,query){
+ if(query.get('abRoller')==='spill'&&code.includes('let orbital=clamp(')){
+   code=replaceShader(code,'let launch=orbital+vec3f(wind.x,0,wind.y)*0.16+vec3f(0,1.0+r.y*3.0,0);',/* wgsl */`
+   // Transfer a bounded fraction of local upward orbital energy into spray.
+   let kick=sqrt(fresh)*max(0.0,orbital.y);
+   let launch=orbital+vec3f(wind.x,0,wind.y)*.16+vec3f(0,1.0+r.y*3.0+min(kick,2.0),0);`);
+ }
  if(query.get('abRain')!=='velocity'||!code.includes('let stretch=select(1.0,12.0,rain);'))return code;
  code=replaceShader(code,' let world=p.p.xyz+right*uv.x*drawRadius+up*uv.y*drawRadius*stretch;',/* wgsl */`
  // Project the simulated velocity, including perspective motion, into the

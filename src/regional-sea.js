@@ -1,4 +1,5 @@
 import {shortEnergy} from './wind-roughness.js';
+import {frontPosition} from './environment.js';
 
 // Only the sub-metre cascades respond locally. Eight seconds is an explicit
 // short-wave relaxation assumption, not a calibrated regional wave forecast.
@@ -16,7 +17,8 @@ export function regionalSeaUniforms(state,origin,enabled,out,offset=228){
       Math.min(4,Math.max(.25,shortEnergy(w,state.sea.fetchKm*1000)/base)));
     lastKey=key;
   }
-  out.set([f.x+axis[0]*f.speed*time-origin[0],f.z+axis[1]*f.speed*time-origin[1],f.width,f.length],offset);
+  const [x,z]=frontPosition(f,time);
+  out.set([x-origin[0],z-origin[1],f.width,f.length],offset);
   out.set([...axis,f.speed,Math.min(time,8*SHORT_SEA_SECONDS)],offset+4);
   out.set(enabled?[ratios[0],ratios[1],+f.enabled,SHORT_SEA_SECONDS]:[1,1,0,SHORT_SEA_SECONDS],offset+8);
 }

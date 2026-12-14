@@ -24,6 +24,7 @@ try{
  const query=new URLSearchParams(location.search);
  if(query.has('waterLayer'))report.waterLayer=await verifyWaterLayer(device);
  if(query.has('phaseResidency'))report.phaseResidency=await verifyPhaseResidency(device);
+ if(query.has('crestTransfer'))report.crestTransfer=await verifyPhaseResidency(device,true);
  if(query.has('lightStorage'))report.lightStorage=await verifyLightStorage(device);
  if(query.has('recoveredTrials')){
    report.direction=await (await import('./tests/wind-direction-gpu.js')).windDirectionChecks(device);

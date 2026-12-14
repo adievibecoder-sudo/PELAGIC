@@ -1,4 +1,8 @@
 import {setupUI,download} from './ui.js';
+import {waveSteps} from './environment.js';
+import {sequenceReport} from './sequence-report.js';
+import {spanLighting,depthLighting,duskGain,lensScatter,LENS_DECAY,focusLighting} from './wgsl/marine-light.js';
+import {weatherColumns,cloudEvolution,stormPulse} from './wgsl/weather-columns.js';
 import {gpuLedger} from './gpu-ledger.js';
 import {phase1LightReadback} from '../tests/phase1-light-readback.js';
 // WebGPU ocean â€” custom renderer.
@@ -8,7 +12,9 @@ import { N, CASCADES, SKY_W, SKY_H, ENV_SIZE, ENV_MIPS, CONFIG, Q } from './wgsl
 import {windDirectionShader} from './wgsl/wind-direction.js';
 import { sanitize, preset, scenePreset, PRESETS, QUALITY, toURL } from './settings.js';
 import {createEnvironment,commandEnvironment,previewLighting,advanceEnvironment,sampleEnvironment,environmentUniforms,airWindUniforms,environmentSnapshot,environmentControls,restoreEnvironment,WEATHER_KEYS,SEA_KEYS} from './environment.js';
-import { cosSpreadNorm, PATCHES, omega } from './numerics.js';
+import { cosSpreadNorm, PATCHES } from './numerics.js';
+import {phaseInitializer} from './wave-phases.js';
+import {independentSwell} from './wgsl/independent-swell.js';
 import { swellAlpha } from './sea-spectrum.js';
 import {bubblePlumeShader} from './wgsl/bubble-plumes.js';
 import {cloudOrganizationShader} from './wgsl/cloud-organization.js';
@@ -16,7 +22,7 @@ import { celestial } from './astronomy.js';
 import { lunarLight, twilightExposure } from './celestial-light.js';
 import {localOrigin,cascadeOrigin,foamPatternOrigin,FRAME_BYTES,FRAME_FLOATS,FOAM_BYTES} from './spatial-origin.js';
 import { runtimeInput, validCamera } from './runtime-input.js';
-import {renderOptions,sameRenderOptions,withRenderDefaults} from './render-options.js';
+import {renderOptions,sameRenderOptions,withRenderDefaults,previewOptions} from './render-options.js';
 import {waterCoefficients} from './water-coefficients.js';
 import { PARTICLE_COUNT, PARTICLE_UPDATE, PARTICLE_RENDER, particleMotionShader, particleWindShader } from './wgsl/particles.js';
 import { spectralReadback } from '../tests/spectral-readback.js';
@@ -84,7 +90,7 @@ import {whitewaterShader,WHITEWATER_COUNT} from './wgsl/whitewater.js';
 import {whitewaterChecks} from '../tests/whitewater-readback.js';
 import {crestSupportChecks,crestTextureChecks,crestSheetReadback} from '../tests/crest-support-readback.js';
 import {crestWhitewaterShader} from './wgsl/crest-whitewater.js';
-import {crestSheetShader,CREST_SHEET_RENDER,CREST_SHEET_COUNT,CREST_SHEET_NODES,CREST_SHEET_VERTICES,CREST_SHEET_NODE_BYTES} from './wgsl/crest-sheet.js';
+import {crestSheetShader,CREST_SHEET_RENDER,spillingSheet,CREST_SHEET_COUNT,CREST_SHEET_NODES,CREST_SHEET_VERTICES,CREST_SHEET_NODE_BYTES} from './wgsl/crest-sheet.js';
 import {crestSurfaceShader,CREST_SURFACE_SIZE,CREST_SURFACE_CLEAR,CREST_SURFACE_BUILD} from './wgsl/crest-surface.js';
 import {crestSurfaceChecks} from '../tests/crest-surface-readback.js';
 
@@ -96,6 +102,13 @@ const whitewaterParcels=qs.get('abWhitewater')==='parcels';
 const crestTracking=qs.get('abCrest')==='phase';
 const crestSheets=qs.get('abCrestShape')==='sheet';
 const crestSurface=crestSheets&&qs.get('abCrestSurface')==='water';
+const spill=qs.get('abRoller')==='spill';
+const deposit=qs.get('abTrail')==='deposit';
+if(deposit&&(!crestSurface||qs.get('abBreaking')!=='phase-resident'))throw Error('Crest transfer requires resident foam and tracked water footprints');
+const lensTrial=['lens','both'].includes(qs.get('abOptics'));
+const fluxTrial=['focus','both'].includes(qs.get('abOptics'));
+const BLOOM_LEVELS=8;
+if(spill&&!crestSurface)throw Error('Spill requires tracked water crest sheets');
 const particleCount=PARTICLE_COUNT+(whitewaterParcels?WHITEWATER_COUNT:0);
 const cameraHistory=temporalEnabled?temporalCamera(qs.get('taaJitter')||'msaa4'):null;
 const queueDriven=qs.has('shot')||qs.has('video')||(qs.has('benchmark')&&qs.get('benchmarkMode')==='queue');
@@ -184,7 +197,12 @@ async function main() {
   ctx.configure({ device, format: swapFormat, alphaMode: 'opaque', usage: TU.RENDER_ATTACHMENT | TU.COPY_SRC });
 
   async function shader(code, label) {
+    if(lensTrial)code=lensScatter(code,BLOOM_LEVELS);
+    if(fluxTrial)code=focusLighting(code);
+    if(qs.get('abShoulders')==='span')code=spanLighting(code);
+    if(qs.get('abDepth')==='integrated')code=depthLighting(code);
     code=windDirectionShader(code,qs);
+    if(qs.get('abSwell')==='independent')code=independentSwell(code);
     code=slopePrecisionShader(code,preciseSlopes);
     code=stressRoughnessShader(code,qs);
     code=cloudAppearanceShader(cloudLightPathShader(waveDiagnosticShader(cloudConvectionShader(cloudBankShader(phase0Shader(code,qs),qs),qs),qs),qs),qs);
@@ -217,6 +235,8 @@ async function main() {
     code=temporalShader(code,temporalEnabled);
     code=environmentSymmetryShader(cloudWorkShader(code,qs),qs);
     code=cloudOrganizationShader(code,qs);
+    if(qs.get('abSky')==='evolving')code=cloudEvolution(code);
+    if(qs.get('abWeather')==='columns')code=weatherColumns(code);
     code=lightStorageShader(code,qs);
     const m = device.createShaderModule({ code, label });
     const info = await m.getCompilationInfo();
@@ -364,8 +384,10 @@ async function main() {
     label: 'foam world ' + i, size: [FOAM_RES, FOAM_RES, foamLayers], format: 'rgba16float', mipLevelCount: FOAMW_MIPS,
     usage: TU.TEXTURE_BINDING | TU.STORAGE_BINDING | TU.COPY_SRC,
   }));
-  const foamUBO = mkBuf(FOAM_BYTES, GU.UNIFORM | GU.COPY_DST, 'foam ubo');
-  const foamUArr = new ArrayBuffer(FOAM_BYTES);
+  const crestSurfaceBuf=crestSurface?mkBuf(CREST_SURFACE_SIZE*CREST_SURFACE_SIZE*4,GU.STORAGE,'surface crest activity'):null;
+  const foamUArr = new ArrayBuffer(FOAM_BYTES+(deposit?16:0));
+  const foamUBO = mkBuf(foamUArr.byteLength, GU.UNIFORM | GU.COPY_DST, 'foam ubo');
+  const lastCrestCamera=new Float32Array(2);
   const foamUI = new Int32Array(foamUArr);
   const foamUF = new Float32Array(foamUArr);
   const foamSnap = new Int32Array(4);  // previous camera texel per level
@@ -375,7 +397,7 @@ async function main() {
     magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear', addressModeU: 'repeat', addressModeV: 'repeat',
   });
   const bgFoamUpd = [0, 1].map((i) => bg(foamUpdPipe, [{ buffer: foamUBO }, lvl(foamW[1 - i], 0), lvl(foamW[i], 0),
-    fullArr(dispTex), fullArr(derivTex), samplerSim, fullArr(lastDisp)], 'foamupd' + i));
+    fullArr(dispTex), fullArr(derivTex), samplerSim, fullArr(lastDisp),...(deposit?[{buffer:crestSurfaceBuf}]:[])], 'foamupd' + i));
   const bgFoamMips = [0, 1].map((i) => {
     const out = [];
     for (let m = 1; m < FOAMW_MIPS; m++) out.push(bg(arr16MipPipe, [lvl(foamW[i], m - 1), lvl(foamW[i], m)]));
@@ -431,7 +453,6 @@ async function main() {
   let particleTimeRemaining=0;
   const crestFrameBuf=crestTracking?mkBuf(WHITEWATER_COUNT*16,GU.STORAGE|GU.COPY_SRC|GU.COPY_DST,'phase crest frames'):null;
   const crestNodeBuf=crestSheets?mkBuf(CREST_SHEET_COUNT*CREST_SHEET_NODES*CREST_SHEET_NODE_BYTES,GU.STORAGE|GU.COPY_SRC|GU.COPY_DST,'connected crest sheet nodes'):null;
-  const crestSurfaceBuf=crestSurface?mkBuf(CREST_SURFACE_SIZE*CREST_SURFACE_SIZE*4,GU.STORAGE,'surface crest activity'):null;
   const crestSurfaceClear=crestSurface?await computePipe(CREST_SURFACE_CLEAR,'clear surface crests'):null;
   const crestSurfaceBuild=crestSurface?await computePipe(CREST_SURFACE_BUILD,'union surface crests'):null;
   const crestSurfaceClearBG=crestSurface?bg(crestSurfaceClear,[{buffer:crestSurfaceBuf}]):null;
@@ -461,8 +482,8 @@ async function main() {
   const particlePipe=await device.createRenderPipelineAsync({layout:'auto',vertex:{module:particleModule,entryPoint:'vs'},fragment:{module:particleModule,entryPoint:'fs',targets:[{format:HDR,blend:{color:{srcFactor:'src-alpha',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'one',dstFactor:'one-minus-src-alpha'}}}]},primitive:{topology:'triangle-list'},depthStencil:{format:'depth32float',depthWriteEnabled:false,depthCompare:'greater'},multisample:{count:MSAA}});
   const particleDrawBG=bg(particlePipe,[{buffer:frameUBO},{buffer:particleBuf},irradianceView,sampClamp,shadowView,transView,sampClamp,...(whitewaterParcels?[waveShadow.createView()]:[]),...(crestTracking?[{buffer:crestFrameBuf}]:[])]);
   let crestSheetPipe=null,crestSheetBG=null;
-  if(crestSheets&&!crestSurface){
-    const module=await shader(CREST_SHEET_RENDER,'connected crest sheet');
+  if(crestSheets&&(!crestSurface||spill)){
+    const module=await shader(spill?spillingSheet():CREST_SHEET_RENDER,'connected crest sheet');
     crestSheetPipe=await device.createRenderPipelineAsync({layout:'auto',vertex:{module,entryPoint:'vs'},fragment:{module,entryPoint:'fs',targets:[{format:HDR,blend:{color:{srcFactor:'src-alpha',dstFactor:'one-minus-src-alpha'},alpha:{srcFactor:'one',dstFactor:'one-minus-src-alpha'}}}]},primitive:{topology:'triangle-list'},depthStencil:{format:'depth32float',depthWriteEnabled:false,depthCompare:'greater'},multisample:{count:MSAA}});
     const entries=[{buffer:frameUBO},{buffer:crestNodeBuf},irradianceView,sampClamp,shadowView,waveShadow.createView(),transView].map((resource,binding)=>({binding,resource}));
     crestSheetBG=device.createBindGroup({layout:crestSheetPipe.getBindGroupLayout(0),entries});
@@ -584,7 +605,6 @@ async function main() {
   // --------------------------------------------------------------------------------------
   // Screen-size dependent targets
   // --------------------------------------------------------------------------------------
-  const BLOOM_LEVELS = 8;
   const linSamp = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
   const compUBO = mkBuf(32, GU.UNIFORM | GU.COPY_DST, 'composite ubo');
   const compData = new Float32Array(8);
@@ -651,7 +671,7 @@ async function main() {
     }
     for (let m = BLOOM_LEVELS - 1; m > 0; m--) {
       const sw = Math.max(1, bw >> m), sh = Math.max(1, bh >> m);
-      tmp[0] = 1 / sw; tmp[1] = 1 / sh; tmp[2] = 1.0; tmp[3] = 1.0;
+      tmp[0] = 1 / sw; tmp[1] = 1 / sh; tmp[2] = 1.0; tmp[3] = lensTrial?LENS_DECAY:1.0;
       const ubo = bloomUBOs[BLOOM_LEVELS + m];
       device.queue.writeBuffer(ubo, 0, tmp);
       upBGs.push(bg(upPipe, [bv[m], linSamp, { buffer: ubo }]));
@@ -859,17 +879,15 @@ async function main() {
   // --------------------------------------------------------------------------------------
   let simTime = environment.clocks.wave;
   let frameIndex = 0;
+  let extraTransportIndex = 0;
   let phaseEpoch = -Infinity;
+  const fillPhases=phaseInitializer(N,CASC_L);
   function resetPhases(time) {
-    for(let c=0;c<C;c++)for(let y=0;y<N;y++)for(let x=0;x<N;x++) {
-      const k=Math.hypot(x>=N/2?x-N:x,y>=N/2?y-N:y)*2*Math.PI/CASC_L[c];
-      const angle=(omega(k)*time)%(2*Math.PI),i=((c*N+y)*N+x)*2;
-      phaseData[i]=Math.cos(angle);phaseData[i+1]=Math.sin(angle);
-    }
+    fillPhases(phaseData,time);
     device.queue.writeBuffer(phaseBuf,0,phaseData);phaseEpoch=time;
   }
 
-  function writeFrame(time) {
+  function writeFrame(time,intermediate=false) {
     const aspect = W / H;
     const tanY = Math.tan(cam.fovY * 0.5), tanX = tanY * aspect;
     const near = 0.05;
@@ -898,6 +916,9 @@ async function main() {
     const weather=sampleEnvironment(environment,cam.x,cam.z);
     f[64] = R0; f[65] = GRID; f[66] = FOAM_LEVEL_SIZE[0]; f[67] = FOAM_LEVEL_SIZE[1];
     f[68] = P.exposure; f[69] = P.bloom; f[70] = frameIndex; f[71] = P.debug || DBG;
+    // Reserve a separate, exactly representable f32 range for intermediate
+    // particle draws. Final frame numbers also select the light-cache face.
+    if(intermediate)f[70]=0x800000+(extraTransportIndex++ & 0x7fffff);
     f[72] = weather.haze; f[73] = Math.max(cam.y, 10) * 0.001; f[74] = weather.veil; f[75] = 0.9;
     // Three-band absorption/backscatter proxies and declared unresolved slope variance.
     const {absorption,backscatter}=waterCoefficients(P.turbidity,P.dissolvedAbsorption,P.mineralScattering);
@@ -906,12 +927,12 @@ async function main() {
     const surfaceDrift=0.03*P.windSpeed;
     f[80]=Math.cos(P.windDir*D2R)*surfaceDrift+Math.cos(P.currentDir*D2R)*P.currentSpeed;
     f[81]=Math.sin(P.windDir*D2R)*surfaceDrift+Math.sin(P.currentDir*D2R)*P.currentSpeed;
-    f[82]=0;f[83]=2.6;
+    f[82]=qs.get('abWeather')==='columns'?stormPulse(environment,P.weatherRate):0;f[83]=2.6;
     f[84] = 0.43; f[85] = 2.5; f[86] = P.foam; f[87] = 1.0;
     f[88] = (5.802e-3 + 4.40e-3 * P.haze) * 1e-3;
     f[89] = (13.558e-3 + 4.40e-3 * P.haze) * 1e-3;
     f[90] = (33.1e-3 + 4.40e-3 * P.haze) * 1e-3;
-    f[91] = 1.5e-5+P.rain*0.00035;
+    f[91] = 1.5e-5+(qs.get('abWeather')==='columns'?0:P.rain*0.00035);
     f[92] = 1.1; f[93] = P.clouds; f[94] = 2.2; f[95] = time;
     f[99]=waterH;f[103]=nowDT;
     const astro=celestial(new Date(environment.utcEpoch+environment.clocks.astronomy*1000),P.latitude,P.longitude);
@@ -934,10 +955,10 @@ async function main() {
     if(qs.get('abWind')==='legacy'){
       f.set([Math.cos(weather.windDir*D2R),Math.sin(weather.windDir*D2R),weather.windSpeed*weather.gust],56);
     }
-    foamPatternOrigin(origin,[f[56],f[57]],time,[f[80],f[81]],f,140);
+    foamPatternOrigin(origin,[f[56],f[57]],1,environment.foamDistance,f,140);
     roughnessUniforms(environment,origin,['wind','stress'].includes(qs.get('maRoughness')),f);
     regionalSeaUniforms(environment,origin,qs.get('abSea')==='regional',f);
-    if(cameraHistory){
+    if(cameraHistory&&!intermediate){
       temporalState=cameraHistory.write(f,[cam.x,cam.y,cam.z],fixedDt||frameMs/1000,environment.revision);
       if(qs.get('taaHistory')==='off')f[224]=0;
     }
@@ -951,6 +972,7 @@ async function main() {
   const ui=setupUI(P,cam,{
     adapter:adapterInfo,time:()=>simTime,snapshot:()=>environmentSnapshot(environment),
     rendering:()=>renderOptions(qs),
+    preview(id){location.href=toURL(P,cam,simTime,location.href,environmentSnapshot(environment),previewOptions(id));},
     controls:()=>environmentControls(environment,P,cam.x,cam.z),
     change(key,value){
       // Seed, optics and celestial edits do not all increment environment.revision.
@@ -1048,6 +1070,36 @@ async function main() {
     }
   }
 
+  function unionCrests(cp){
+    cp.setPipeline(crestSurfaceClear);cp.setBindGroup(0,crestSurfaceClearBG);cp.dispatchWorkgroups(CREST_SURFACE_SIZE*CREST_SURFACE_SIZE/64);
+    cp.setPipeline(crestSurfaceBuild);cp.setBindGroup(0,crestSurfaceBuildBG);cp.dispatchWorkgroups(Math.ceil(CREST_SHEET_COUNT/64));
+  }
+
+  function publishDisplacement(enc){
+    for(let m=0;m<SIM_MIP_COUNT;m++){
+      enc.copyTextureToTexture({texture:dispTex,mipLevel:m},{texture:lastDisp,mipLevel:m},[N>>m,N>>m,C]);
+      if(lastDerivatives)enc.copyTextureToTexture({texture:derivTex,mipLevel:m},{texture:lastDerivatives,mipLevel:m},[N>>m,N>>m,C]);
+    }
+  }
+
+  function uploadWaveStep(dt,intermediate){
+    updateOrigin();
+    writeFrame(simTime,intermediate);
+    writeSimStatic();
+    if(needSpectrum){simF[24]=swellAlpha(P.swellHs,simF[46]);simF[25]=cosSpreadNorm(P.swellSpread);}
+    simF[52]=simTime;simF[53]=dt;
+    device.queue.writeBuffer(simUBO,0,simF);
+    writeFoamUniforms(dt);
+  }
+
+  function initSpectrum(cp){
+    if(!needSpectrum)return;
+    cp.setPipeline(initPipe);
+    cp.setBindGroup(0,bgInit);
+    cp.dispatchWorkgroups(N/16,N/16,C);
+    needSpectrum=false;
+  }
+
   function writeFoamUniforms(dt) {
     for (let l = 0; l < 2; l++) {
       const ts = FOAM_LEVEL_SIZE[l] / FOAM_RES;
@@ -1073,6 +1125,11 @@ async function main() {
     roughnessUniforms(environment,origin,['wind','stress'].includes(qs.get('maRoughness')),foamUF,48);
     regionalSeaUniforms(environment,origin,qs.get('abSea')==='regional',foamUF,56);
     if(regionalDrift)airWindUniforms(environment,origin[0],origin[1],foamUF,68);
+    if(deposit){
+      foamUF.set(lastCrestCamera,FOAM_BYTES/4);
+      foamUF.set(originDelta,FOAM_BYTES/4+2);
+      lastCrestCamera[0]=frameF[16];lastCrestCamera[1]=frameF[18];
+    }
     device.queue.writeBuffer(foamUBO, 0, foamUArr);
   }
 
@@ -1144,18 +1201,42 @@ async function main() {
       cam.x=captureCamera.x+elapsed*1.5;cam.yaw=captureCamera.yaw+elapsed*.08;
     }
     phase1Motion(now);
-    advanceEnvironment(environment,dt,P,cam.x,cam.z);
+    const steps=sceneReset?1:waveSteps(dt,P);
+    const interval=sceneReset?0:dt/steps;
+    // Intermediate steps retain the actual preceding FFT and advect foam and
+    // particles. Queue each before changing its uniforms. Draw only the last.
+    if(steps>1)cameraHistory?.reset('multiple wave steps');
+    for(let i=1;i<steps;i++){
+      advanceEnvironment(environment,interval,P);
+      Object.assign(P,environment.sea);
+      if(simTime-phaseEpoch>120)resetPhases(simTime);
+      simTime=environment.clocks.wave;
+      nowDT=interval*P.timeScale;
+      uploadWaveStep(nowDT,true);
+      const sub=device.createCommandEncoder();
+      const pass=sub.beginComputePass(i===1&&hasTS?{timestampWrites:{querySet:tsQuery,beginningOfPassWriteIndex:0}}:{});
+      initSpectrum(pass);
+      encodeSim(pass);
+      pass.setPipeline(particleCompute);
+      pass.setBindGroup(0,particleBG[foamCur]);
+      pass.dispatchWorkgroups(particleCount/64);
+      if(deposit)unionCrests(pass);
+      pass.end();
+      publishDisplacement(sub);
+      device.queue.submit([sub.finish()]);
+    }
+    advanceEnvironment(environment,interval,P,cam.x,cam.z);
     const local=sampleEnvironment(environment,cam.x,cam.z);
     Object.assign(P,environment.sea,{clouds:local.clouds,cloudDepth:local.cloudDepth,rain:local.rain,haze:local.haze,veil:local.veil});
     if(frameIndex%4===0){const signature=SEA_KEYS.map(k=>P[k].toFixed(7)).join(',');if(signature!==lastSeaSignature){needSpectrum=true;lastSeaSignature=signature;}}
     if(Math.abs(P.haze-lutHaze)>.005){needLUT=true;lutHaze=P.haze;}
     // A scene cut has no meaningful velocity from the previous scene's FFT.
-    dt = P.paused || sceneReset ? 0 : Math.min(dt*P.timeScale,0.1);
+    dt = P.paused ? 0 : interval*P.timeScale;
     nowDT=dt;
     // Camera-local rain cannot gate sources elsewhere in the particle domain.
     // Let existing populations expire after sources stop (longest life 4.5 s).
     const particleSources=P.spray>0||environment.weather.rain>0||environment.front.enabled||whitewaterParcels;
-    particleTimeRemaining=particleSources?4.5:Math.max(0,particleTimeRemaining-dt);
+    particleTimeRemaining=particleSources?4.5:Math.max(0,particleTimeRemaining-dt*steps);
     const particlesActive=particleTimeRemaining>0;
     if(simTime-phaseEpoch>120) resetPhases(simTime);
     simTime = environment.clocks.wave;
@@ -1167,13 +1248,7 @@ async function main() {
       P.resolution=Math.max(0.65,Math.min(Q.scale,P.resolution*0.8+next*0.2));
     }
 
-    updateOrigin();
-    writeFrame(simTime);
-    writeSimStatic();
-    if(needSpectrum){simF[24]=swellAlpha(P.swellHs,simF[46]);simF[25]=cosSpreadNorm(P.swellSpread);}
-    simF[52] = simTime; simF[53] = dt;
-    device.queue.writeBuffer(simUBO, 0, simF);
-    writeFoamUniforms(dt);
+    uploadWaveStep(dt,false);
     selectAll();
     if (nodeCount) {
       const instances=nearFirst?orderOceanNodes(instData,orderedInstances,nodeOrder,nodeDistances,nodeCount,cam.x-origin[0],cam.z-origin[1]):instData;
@@ -1199,13 +1274,10 @@ async function main() {
       if(crestNodeBuf)enc.clearBuffer(crestNodeBuf);
       sceneReset=false;
     }
-    let cp = enc.beginComputePass(computeDesc);
-    if (needSpectrum) {
-      cp.setPipeline(initPipe);
-      cp.setBindGroup(0, bgInit);
-      cp.dispatchWorkgroups(N / 16, N / 16, C);
-      needSpectrum = false;
-    }
+    // The simulation interval includes every submitted substep and any
+    // intervening queue gaps, even during accelerated playback.
+    let cp = enc.beginComputePass(steps>1&&hasTS?{timestampWrites:{querySet:tsQuery,endOfPassWriteIndex:1}}:computeDesc);
+    initSpectrum(cp);
     if (needLUT) {
       atmoF[0] = P.haze;
       device.queue.writeBuffer(atmoUBO, 0, atmoF);
@@ -1244,13 +1316,11 @@ async function main() {
     cp.setBindGroup(0,bgShadow);
     cp.dispatchWorkgroups(32,32);
     if(particlesActive||originDelta.some(x=>x!==0)){cp.setPipeline(particleCompute);cp.setBindGroup(0,particleBG[foamCur]);cp.dispatchWorkgroups(particleCount/64);}
-    if(crestSurface){
-      cp.setPipeline(crestSurfaceClear);cp.setBindGroup(0,crestSurfaceClearBG);cp.dispatchWorkgroups(CREST_SURFACE_SIZE*CREST_SURFACE_SIZE/64);
-      cp.setPipeline(crestSurfaceBuild);cp.setBindGroup(0,crestSurfaceBuildBG);cp.dispatchWorkgroups(Math.ceil(CREST_SHEET_COUNT/64));
-    }
+    if(crestSurface)unionCrests(cp);
     cp.end();
     const responsiveCache=qs.get('abLightCache')==='responsive'&&needsCurrentLightCache(previousLightFrame,frameF);
-    const fullCache=envFull>0||responsiveCache;
+    const flashChanged=frameF[82]!==cacheF[82];
+    const fullCache=envFull>0||responsiveCache||flashChanged;
     if(qs.get('abLightCache')==='responsive')previousLightFrame=frameF.slice();
     if(fullCache)cacheFace=0;
     if(cacheFace===0){
@@ -1315,10 +1385,7 @@ async function main() {
     }
     // Foam and particle transport already consumed the preceding displacement.
     // Retain it through motion rendering, then publish this frame for all readers.
-    for(let m=0;m<SIM_MIP_COUNT;m++){
-      enc.copyTextureToTexture({texture:dispTex,mipLevel:m},{texture:lastDisp,mipLevel:m},[N>>m,N>>m,C]);
-      if(lastDerivatives)enc.copyTextureToTexture({texture:derivTex,mipLevel:m},{texture:lastDerivatives,mipLevel:m},[N>>m,N>>m,C]);
-    }
+    publishDisplacement(enc);
 
     bloomFirstData.set([1/W,1/H,1,frameF[60]]);
     device.queue.writeBuffer(bloomUBOs[0],0,bloomFirstData);
@@ -1338,7 +1405,8 @@ async function main() {
       p.end();
     }
 
-    compData[0] = P.exposure * frameF[60] * frameF[123]; compData[1] = P.bloom; compData[2] = frameIndex % 64; compData[3] = 0.10;
+    const adaptation=qs.get('abDusk')==='adapt'?duskGain(frameF[33]):1;
+    compData[0] = P.exposure * frameF[60] * frameF[123]*adaptation; compData[1] = P.bloom; compData[2] = frameIndex % 64; compData[3] = 0.10;
     compData[4] = 1.0; compData[5] = 1.0; compData[6] = 0; compData[7] = 0;
     device.queue.writeBuffer(compUBO, 0, compData);
     const swapTex = ctx.getCurrentTexture();
@@ -1376,7 +1444,7 @@ async function main() {
     if(frameIndex>30){frameRecords.push({id:frameIndex,raf:now,cpuStart,submitStart,submitEnd,frame:frameMs,cpu:cpuMs,visibility:document.visibilityState,focused:document.hasFocus(),embedded:parent!==window,time:simTime,camera:[cam.x,cam.y,cam.z,cam.yaw,cam.pitch],cacheVersion:cachePublished?.version,cacheAgeFrames:frameIndex-(cachePublished?.frame||0),
       weather:{...local,clocks:{...environment.clocks},swellHs:P.swellHs,seaWind:P.windSpeed},probeAgeFrames:frameIndex-probeCompletedFrame,readbackHeight:waterH});if(frameRecords.length>4000)frameRecords.shift();}
     if (doProbe) { probePending = true;probeSubmittedFrame=frameIndex; probeRead.mapAsync(GPUMapMode.READ).then(onProbe, onProbeFail); }
-    if (doTs) { timingFrame={id:frameIndex,submitEnd,cpu:cpuMs,frame:frameMs,width:W,height:H};tsPending = true; tsRead.mapAsync(GPUMapMode.READ).then(onTsMapped, onTsFail); }
+    if (doTs) { timingFrame={id:frameIndex,waveSteps:steps,submitEnd,cpu:cpuMs,frame:frameMs,width:W,height:H};tsPending = true; tsRead.mapAsync(GPUMapMode.READ).then(onTsMapped, onTsFail); }
     if (readBuf) saveShot(readBuf, Math.ceil(W * 4 / 256) * 256, true);
     if(qs.has('benchmark') && (frameIndex>=runtime.frames || now-benchmarkStart>=runtime.benchmarkSeconds*1000)){
       benchmarkStopReason=frameIndex>=runtime.frames?'frame limit':'wall-clock limit';
@@ -1398,7 +1466,7 @@ async function main() {
   }
 
   function evidenceReport(){return {version:qs.get('ma')==='1'?'0.4-milestone-a':'0.4-phase1',sourceStart,sourceCheckpoint:qs.get('revision')||'development',adapter:adapterInfo,backend:'native-webgpu',timestampQuery:hasTS,settings:{...P},camera:{...cam},simulationTime:simTime,frameIndex,width:W,height:H,nodes:nodeCount,errors,measurements,frameRecords,
-    allocations:allocations.report(),environment:environmentSnapshot(environment),rendering:{requested:requestedRendering,effective:renderOptions(qs),defaults:'AB11 phase-resident foam, coherent light storage and cloud-base profile'},lightCache:{published:cachePublished,history:cacheHistory,units:'relative scene-linear RGB radiance / irradiance; not absolute SI calibrated',latency:'complete snapshot, six-frame build; responsive mode uses current-frame builds for fast celestial changes; direct shadow current frame'},browserTasks,
+    allocations:allocations.report(),environment:environmentSnapshot(environment),rendering:{requested:requestedRendering,effective:renderOptions(qs),defaults:renderOptions(withRenderDefaults(''))},lightCache:{published:cachePublished,history:cacheHistory,units:'relative scene-linear RGB radiance / irradiance; not absolute SI calibrated',latency:'complete snapshot, six-frame build; responsive mode uses current-frame builds for fast celestial changes; direct shadow current frame'},browserTasks,
     phase0:{query:Object.fromEntries(qs),profile:phase0Profile,note:'Experimental toggles are Phase 0 hypotheses, not accepted features.'},userAgent:navigator.userAgent,
     foamPatternCalibration,worldOrigin:origin,benchmarkStopReason,benchmarkWallSeconds:benchmarkStart===null?0:(performance.now()-benchmarkStart)/1000,
     surfaceProbe:{height:waterH,scope:'Asynchronous camera-point height; optical classification uses the current GPU near-plane map.'},
@@ -1427,12 +1495,15 @@ async function main() {
     buf.destroy();
     const oc = new OffscreenCanvas(W, H);
     oc.getContext('2d').putImageData(img, 0, 0);
-    const blob = await oc.convertToBlob({ type: 'image/png' });
+    const preview=!captureRequested&&qs.get('preview')==='webp';
+    const blob = await oc.convertToBlob(preview?{type:'image/webp',quality:.94}:{type:'image/png'});
     if(captureRequested){captureRequested=false;download(blob,'pelagic-'+Date.now()+'.png');shooting=false;scheduleFrame();return;}
     const nm = shotSeq > 1 ? shotName.replace('.png', `_${shotIdx}.png`) : shotName;
     const stage=qs.get('stage')||'v03-local';
-    await postEvidence('/__shot?stage='+stage+'&name=' + encodeURIComponent(nm),blob);
+    const filename=blob.type==='image/webp'?nm.replace(/\.png$/,'.webp'):nm;
+    await postEvidence('/__shot?stage='+stage+'&name=' + encodeURIComponent(filename),blob);
     const report=evidenceReport();
+    report.image={filename,format:blob.type,lossless:blob.type==='image/png',bytes:blob.size};
     if(crestSheets&&qs.get('abSheetChecks')==='1')report.crestSheets=await crestSheetReadback(device,crestNodeBuf,qs.get('abCrestEdge')==='fade');
     if(qs.get('abSurfaceChecks')==='1')report.crestSurfaceChecks=await crestSurfaceChecks(device);
     if(qs.get('abWhitewaterChecks')==='1')report.whitewaterChecks=await whitewaterChecks(device);
@@ -1455,13 +1526,15 @@ async function main() {
       report.discreteSpectrum=discreteSpectrumLedger(P,N,qs);
       report.slopeMipBudget=await slopeMipReadback(device,derivTex,momTex);
     }
-    await postEvidence('/__evidence?stage='+stage+'&name='+encodeURIComponent(nm.replace('.png','.json')),JSON.stringify(report,null,2));
-    log('shot saved ' + nm + ' gpu ' + gpuMs.toFixed(2) + 'ms nodes ' + nodeCount);
+    const payload=shotSeq>1&&qs.get('reports')!=='full'
+      ?sequenceReport(report,shotName,shotIdx,shotSeq):report;
+    await postEvidence('/__evidence?stage='+stage+'&name='+encodeURIComponent(nm.replace('.png','.json')),JSON.stringify(payload));
+    log('shot saved ' + filename + ' gpu ' + gpuMs.toFixed(2) + 'ms nodes ' + nodeCount);
     shotIdx++;
     shooting = false;
     if (shotIdx < shotSeq) { scheduleFrame(); return; }
     document.title = 'SHOT DONE';
-    if(parent!==window)parent.postMessage({type:'pelagic-capture',name:nm},location.origin);
+    if(parent!==window)parent.postMessage({type:'pelagic-capture',name:filename},location.origin);
     if (qs.get('keep') === '1') scheduleFrame();
   }
 

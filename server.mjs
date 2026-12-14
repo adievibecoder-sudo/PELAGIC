@@ -6,7 +6,7 @@ import {sourceManifest,writeEvidence} from './tools/evidence-store.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.argv[2] || 8080);
-const mime = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.webm': 'video/webm', '.mp4':'video/mp4', '.svg': 'image/svg+xml', '.md': 'text/plain' };
+const mime = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.png': 'image/png', '.webp':'image/webp', '.webm': 'video/webm', '.mp4':'video/mp4', '.svg': 'image/svg+xml', '.md': 'text/plain' };
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, `http://127.0.0.1:${port}`);
@@ -22,13 +22,15 @@ const server = http.createServer(async (req, res) => {
       if (url.pathname === '/__log') { console.log('[renderer]', body.toString().slice(0, 12000)); res.end('ok'); return; }
       if (url.pathname === '/__shot' || url.pathname === '/__evidence') {
         const name = url.searchParams.get('name') || 'capture.png';
-        if (!/^[a-zA-Z0-9_-]+\.(png|webm|json)$/.test(name)) { res.writeHead(400).end('Invalid name'); return; }
+        if (!/^[a-zA-Z0-9_-]+\.(png|webp|webm|json)$/.test(name)) { res.writeHead(400).end('Invalid name'); return; }
         const stage = url.searchParams.get('stage') || 'stage-01';
         let payload=body;
         if(name.endsWith('.json')){
           const report=JSON.parse(body);
-          report.serverEvidence={receivedUTC:new Date().toISOString(),userAgent:req.headers['user-agent']||null,source:await sourceManifest(root)};
-          payload=Buffer.from(JSON.stringify(report,null,2)+'\n');
+          const source=await sourceManifest(root);
+          if(report.sequence?.index>0&&report.sourceStart?.sha256===source.sha256)delete source.files;
+          report.serverEvidence={receivedUTC:new Date().toISOString(),userAgent:req.headers['user-agent']||null,source};
+          payload=Buffer.from(JSON.stringify(report,null,report.sequence?0:2)+'\n');
         }
         const result=await writeEvidence(root,stage,name,payload);
         console.log(new Date().toISOString(),'Evidence saved:',stage,name,result.sha256);

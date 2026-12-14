@@ -51,20 +51,50 @@ fn paint(a:vec3f,b:vec3f,c:vec3f){
   }
 }`;
 
-export function crestSurfaceShader(code,query){
-  if(query.get('abCrestSurface')!=='water'||!code.includes('fn reflectedEnvironment('))return code;
-  if(query.get('abCrestShape')!=='sheet')throw Error('Water crest footprints require crest sheets');
-  code=replaceShader(code,'fn foamCoverage(',COORDS+/* wgsl */`
-@group(0) @binding(17) var<storage,read> crestField:array<u32>;
+const SAMPLE_FIELD=COORDS+/* wgsl */`
 fn crestValue(p:vec2i)->f32 {
   if(any(p<vec2i(0))||any(p>vec2i(511))){return 0.0;}
   return f32(crestField[u32(p.y)*512u+u32(p.x)])/65535.0;
 }
-fn crestActivity(point:vec2f)->f32 {
-  let p=(point-crestOrigin(F.camPos.xz))/CREST_SPACING-.5;
+fn fieldActivity(point:vec2f,origin:vec2f)->f32 {
+  let p=(point-origin)/CREST_SPACING-.5;
+  if(any(p<vec2f(-1))||any(p>vec2f(512))){return 0.0;}
   let cell=vec2i(floor(p));let f=fract(p);
   return mix(mix(crestValue(cell),crestValue(cell+vec2i(1,0)),f.x),
     mix(crestValue(cell+vec2i(0,1)),crestValue(cell+vec2i(1,1)),f.x),f.y);
+}
+`;
+
+function depositTrail(code){
+  code=replaceShader(code,'  airWind: vec4f,','  airWind: vec4f,\n  previousCrestGrid: vec4f,');
+  code=replaceShader(code,'fn wrapIdx(',`
+@group(0) @binding(7) var<storage,read> crestField:array<u32>;
+`+SAMPLE_FIELD+'fn wrapIdx(');
+  // Read the previous union before the next clear. Use the previous displaced
+  // location to look up that field, then let the resident material transport
+  // carry it. Never feed the deposited value into the active event channel.
+  return replaceShader(code,'  f=1.0-(1.0-f)*(1.0-retired);',/* wgsl */`
+  var released=retired;
+  if(hasHistory && dt>0.0 && U.p1.w>0.0){
+    let grid=crestOrigin(U.previousCrestGrid.xy)-U.previousCrestGrid.zw;
+    let oldPoint=p+surfaceOffset-orbital*max(dt,.001)-localDrift*dt;
+    let occupied=fieldActivity(oldPoint,grid);
+    // The phase solver already releases residual. Transfer only a shortfall.
+    released=max(retired,occupied*U.p1.w*(1.0-exp(-dt*2.5)));
+  }
+  f=1.0-(1.0-f)*(1.0-released);`);
+}
+
+export function crestSurfaceShader(code,query){
+  if(query.get('abCrestSurface')!=='water')return code;
+  if(query.get('abCrestShape')!=='sheet')throw Error('Water crest footprints require crest sheets');
+  if(query.get('abTrail')==='deposit'&&code.includes('struct FoamU {'))return depositTrail(code);
+  if(!code.includes('fn reflectedEnvironment('))return code;
+  code=replaceShader(code,'fn foamCoverage(',`
+@group(0) @binding(17) var<storage,read> crestField:array<u32>;
+`+SAMPLE_FIELD+`
+fn crestActivity(point:vec2f)->f32 {
+  return fieldActivity(point,crestOrigin(F.camPos.xz));
 }
 fn foamCoverage(`);
   code=replaceShader(code,'  // submerged bubbles brighten and tint the water just beneath foam',/* wgsl */`

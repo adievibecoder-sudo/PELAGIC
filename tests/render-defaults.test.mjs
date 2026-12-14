@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {withRenderDefaults,renderOptions} from '../src/render-options.js';
+import {withRenderDefaults,renderOptions,previewOptions} from '../src/render-options.js';
+import {createEnvironment,restoreEnvironment} from '../src/environment.js';
 import {preset,toURL} from '../src/settings.js';
 import {OCEAN} from '../src/wgsl/ocean.js';
 import {FOAM_UPDATE} from '../src/wgsl/sim.js';
@@ -14,7 +15,7 @@ import {cloudOrganizationShader} from '../src/wgsl/cloud-organization.js';
 
 test('normal development resolves to the reviewed pair without overriding historical comparisons',()=>{
   const normal=withRenderDefaults('preset=storm&seed=1307');
-  assert.deepEqual(renderOptions(normal),{abBreaking:'phase-resident',abFoam:'relief',abRadiance:'scaled',abLightCache:'responsive',abClouds:'profile'});
+  assert.deepEqual(renderOptions(normal),{abBreaking:'phase-resident',abFoam:'relief',abRadiance:'scaled',abLightCache:'responsive',abClouds:'profile',abDusk:'adapt',abDepth:'integrated',abRain:'velocity'});
   assert.equal(normal.get('seed'),'1307');
   for(const choice of ['abDefaults=legacy','maBreaking=gravity','abBreaking=phase-field',
     'abFoam=volume','abWhitewater=parcels','abCrestLife=supported','abFoamPattern=bubbles']){
@@ -37,6 +38,27 @@ test('shared effective defaults and the legacy comparison survive reloads',()=>{
     assert.deepEqual(renderOptions(withRenderDefaults(query)),effective);
     assert.equal(query.has('shot'),false);assert.equal(query.has('stage'),false);
   }
+});
+
+test('preview switching retains the time, weather and camera and drops unrelated experiments',()=>{
+  const settings=preset('storm'),environment=createEnvironment(settings,1500.25);
+  const camera={x:201,y:8,z:-71,yaw:Math.PI/2,pitch:0};
+  for(const id of ['standard','waves','optics','weather','breaking','combined','integrated']){
+    const choice=previewOptions(id);
+    const link=new URL(toURL(settings,camera,1500.25,'http://localhost/?abWater=volume&shot=private.png',environment,choice));
+    const params=link.searchParams;
+    assert.deepEqual(renderOptions(params),choice);
+    assert.equal(params.get('cam'),'201,8,-71,90,0');
+    assert.equal(Number(params.get('t')),1500.25);
+    assert.deepEqual(restoreEnvironment(JSON.parse(params.get('environment')),settings),environment);
+    const active=withRenderDefaults(params);
+    assert.equal(active.get('abDusk'),'adapt');
+    assert.equal(active.get('abFoam'),'relief');
+    assert.equal(active.has('abRoller'),['combined','breaking','integrated'].includes(id));
+    assert.equal(active.has('abWeather'),['combined','weather','integrated'].includes(id));
+    assert.equal(active.has('abTrail'),id==='integrated');
+  }
+  assert.throws(()=>previewOptions('toString'));
 });
 
 test('default selection generates the exact reviewed shader paths',()=>{
